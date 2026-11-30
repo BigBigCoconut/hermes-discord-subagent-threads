@@ -1,0 +1,344 @@
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+index 41087819fd..da01fa9c8c 100644
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -2423,6 +2423,103 @@ class GatewayTurnMixin:
+         disabled = parse_config_string_list((user_config.get("agent") or {}).get("disabled_toolsets")) or None
+         return enabled, disabled
+ 
++    def _continue_delegated_child(
++        self, binding: Dict[str, Any], message: str, progress_callback: Any = None,
++    ) -> Dict[str, Any]:
++        """Continue a finished delegated child as the parent without adding a turn to the parent conversation."""
++        from gateway.run import _load_gateway_config, _platform_config_key
++        from gateway.session_context import clear_session_vars, set_session_vars
++        from hermes_constants import get_hermes_home
++        from hermes_state_registry import acquire, release_or_close
++        from run_agent import AIAgent as _AIAgent
++        from tools.delegate_continuation_store import continue_claimed_subagent
++        AIAgent: Any = _AIAgent
++
++        route = binding.get("route") or {}
++        session_key = str(binding.get("session_key") or route.get("session_key") or "").strip()
++        parent_session_id = str(binding.get("session_id") or route.get("session_id") or "").strip()
++        child_session_id = str(binding.get("child_session_id") or "").strip()
++        subagent_id = str(binding.get("subagent_id") or "").strip()
++        if not child_session_id:
++            return {"error": "This thread has no bound child session and cannot be continued."}
++        if not all((session_key, parent_session_id, subagent_id)):
++            return {"error": "This thread is missing parent or subagent binding metadata."}
++
++        runner: Any = self
++        source = runner._build_process_event_source({"session_key": session_key})
++        if source is None:
++            from gateway.config import Platform
++            from gateway.session import SessionSource
++            source = SessionSource(
++                platform=Platform.DISCORD,
++                chat_id=str(binding.get("channel_id") or ""),
++                user_id=str(binding.get("owner_id") or ""),
++                scope_id=str(binding.get("guild_id") or ""),
++                chat_type="channel",
++            )
++        user_config = _load_gateway_config()
++        model, runtime_kwargs = self._resolve_session_agent_runtime(
++            source=source, session_key=session_key, user_config=user_config,
++        )
++        self._pre_agent_fallback_notice = None
++        platform_key = _platform_config_key(source.platform)
++        if "toolsets" in binding and isinstance(binding["toolsets"], list):
++            enabled_toolsets = list(binding["toolsets"])
++            disabled_toolsets = None
++        else:
++            enabled_toolsets, disabled_toolsets = self._resolve_turn_toolsets(user_config, source, platform_key)
++        tier = runner._resolve_session_service_tier(
++            source=source, session_key=session_key, model=model, provider=runtime_kwargs.get("provider", ""),
++        )
++        self._service_tier = tier
++        turn_route = self._resolve_turn_agent_config("", model, runtime_kwargs)
++
++        db = acquire(get_hermes_home() / "state.db")
++        tokens = set_session_vars(
++            platform="discord",
++            chat_id=str(binding.get("channel_id") or source.chat_id or ""),
++            chat_type=str(getattr(source, "chat_type", None) or "channel"),
++            thread_id="",
++            user_id=str(binding.get("owner_id") or source.user_id or ""),
++            scope_id=str(binding.get("guild_id") or getattr(source, "scope_id", None) or ""),
++            session_key=session_key,
++            session_id=parent_session_id,
++        )
++        try:
++            parent = AIAgent(
++                model=turn_route["model"],
++                **turn_route["runtime"],
++                request_overrides=turn_route.get("request_overrides"),
++                service_tier=tier,
++                quiet_mode=True,
++                verbose_logging=False,
++                session_id=parent_session_id,
++                platform=platform_key,
++                gateway_session_key=session_key,
++                skip_memory=True,
++                skip_context_files=True,
++                session_db=db,
++                enabled_toolsets=enabled_toolsets,
++                disabled_toolsets=disabled_toolsets,
++            )
++            parent._end_session_on_close = False
++            parent._oneshot_session = False
++            parent.tool_progress_callback = progress_callback
++            try:
++                return continue_claimed_subagent(
++                    subagent_id,
++                    message,
++                    parent,
++                    expected_child_session_id=child_session_id,
++                    expected_owner_session_id=parent_session_id,
++                    toolsets=binding.get("toolsets") if isinstance(binding.get("toolsets"), list) else None,
++                )
++            finally:
++                parent.release_clients()
++        finally:
++            clear_session_vars(tokens)
++            release_or_close(db)
++
+     async def _run_background_task_inner(
+         self, prompt: str, source: "SessionSource", task_id: str,
+         event_message_id: Optional[str] = None, media_urls: Optional[List[str]] = None,
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index 075dbec6bf..f67ab13546 100644
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -124,9 +124,26 @@ class TurnRunner:
+ 
+     # ── progress_callback (agent thread → progress queue) ───────────────────────────────────
+ 
++    def _child_event(self, kind, tool_name, text, identity):
++        ctx = self._ctx
++        adapter = ctx._status_adapter
++        callback = getattr(adapter, "child_event", None)
++        if not callable(callback) or not ctx.source or not ctx.agent_holder:
++            return
++        parent = ctx.agent_holder[0]
++        if parent is None:
++            return
++        self._schedule(callback(ctx.source, ctx.session_key, ctx.session_id, parent, kind, tool_name, text, identity),
++                       "Failed to schedule child thread event")
++
++    def private_child_result(self, identity, text):
++        self._child_event("subagent.final", None, text, identity)
++
+     def progress_callback(self, event_type: str, tool_name: str = None, preview: str = None, args: dict = None, **kwargs):
+         """Callback invoked by agent on tool lifecycle events."""
+         ctx = self._ctx
++        if event_type in {"subagent.start", "subagent.tool", "subagent.text"}:
++            self._child_event(event_type, tool_name, preview, kwargs)
+         # Failed subagent → one clean user-facing notice, handled FIRST, before every progress-queue
+         # gate: platforms with tool_progress off must still hear about a dead delegation.
+         if event_type == "subagent.complete":
+diff --git a/plugins/platforms/discord/adapter.py b/plugins/platforms/discord/adapter.py
+index b49275aaf0..20da8fd678 100644
+--- a/plugins/platforms/discord/adapter.py
++++ b/plugins/platforms/discord/adapter.py
+@@ -1058,7 +1058,9 @@ def _read_discord_prompt_timeout() -> int:
+ from plugins.platforms.discord.adapter_media import DiscordMediaMixin
+ 
+ 
+-class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
++from plugins.platforms.discord.adapter_child_threads import DiscordChildThreadsMixin
++
++class DiscordAdapter(DiscordChildThreadsMixin, DiscordMediaMixin, BasePlatformAdapter):
+     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
+ 
+     MAX_MESSAGE_LENGTH = 2000
+@@ -1317,6 +1319,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
+             # Close any existing client first: a zombie client also fires on_message -> double responses.
+             # Without this, the old client remains connected to Discord gateway and both fire on_message,
+             # causing double responses. See #18187.
++            await self._cancel_child_archive_task()
+             if self._client is not None:
+                 try:
+                     if not self._client.is_closed():
+@@ -1343,6 +1346,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
+                 logger.info("[%s] Connected as %s", adapter_self.name, adapter_self._client.user)
+                 await adapter_self._resolve_allowed_usernames()
+                 adapter_self._ready_event.set()
++                adapter_self._ensure_child_archive_task()
+                 if adapter_self._post_connect_task and not adapter_self._post_connect_task.done():
+                     adapter_self._post_connect_task.cancel()
+                 adapter_self._post_connect_task = asyncio.create_task(
+@@ -1575,6 +1579,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
+                 await asyncio.wait_for(self._ready_event.wait(), timeout=30.0)
+             except asyncio.TimeoutError:
+                 pass
++        if await self._dispatch_child_thread(message):
++            return True
+         admitted, role_authorized = self._discord_message_admission(message, claim=True)
+         if not admitted:
+             return False
+@@ -1971,6 +1977,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
+     async def disconnect(self) -> None:
+         """Disconnect from Discord."""
+         self._disconnecting = True
++        await self._cancel_child_archive_task()
+         # Cancel the liveness probe first so it can't fire a spurious fatal/reconnect mid-teardown.
+         await self._cancel_liveness_task()
+         # Leave voice *before* cancelling the bot task: VoiceClient.disconnect() needs the main
+@@ -2379,6 +2386,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
+ 
+     async def _dispatch_recovered_message(self, message: Any) -> bool:
+         """Run one recovered message through the live Discord ingress gates."""
++        if await self._dispatch_child_thread(message, recovered=True):
++            return True
+         if not isinstance(message.channel, discord.DMChannel):
+             parent_id = self._get_parent_channel_id(message.channel)
+             channel_keys = self._discord_channel_keys(message, parent_id)
+@@ -7393,7 +7402,11 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
+     def _csv(value) -> str:
+         return ",".join(str(v) for v in value) if isinstance(value, list) else str(value)
+ 
+-    seeded_extra = {}
++    seeded_extra = {
++        key: discord_cfg[key]
++        for key in ("subagent_threads", "subagent_thread_idle_seconds")
++        if key in discord_cfg
++    }
+     for key, env_key in _YAML_BOOL_ENV_KEYS:
+         if key in discord_cfg:
+             seeded_extra[key] = discord_cfg[key]  # original type: the shared-key loop seeds bools as bools
+@@ -7406,6 +7419,9 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
+             candidate_extra = discord_platform_cfg.get("extra")
+             if isinstance(candidate_extra, dict):
+                 platform_extra_cfg = candidate_extra
++    for key in ("subagent_threads", "subagent_thread_idle_seconds"):
++        if key in platform_extra_cfg:
++            seeded_extra[key] = platform_extra_cfg[key]
+ 
+     def _gate(key: str, env_key: str, *, from_platform_extra: bool, lower: bool = False) -> None:
+         value = discord_cfg[key] if key in discord_cfg else (platform_extra_cfg.get(key) if from_platform_extra else None)
+diff --git a/tools/delegate_tool_child_run.py b/tools/delegate_tool_child_run.py
+index 0e12ce2b67..bc5ccbec97 100644
+--- a/tools/delegate_tool_child_run.py
++++ b/tools/delegate_tool_child_run.py
+@@ -359,8 +359,17 @@ def _register_child(
+     if owner_session_id and (owner_transport is None or owner_session_record is None):
+         owner_transport, owner_session_record = _capture_gateway_steer_authority(owner_session_id)
+     _raw_depth = getattr(child, "_delegate_depth", 1)
++    from tools.delegate_continuation_store import continuation_db_path_for, register_child_continuation
++    _owner_profile_db = None
++    with _quiet(None):
++        _db_path = continuation_db_path_for(parent_agent)
++        if _db_path is not None:
++            _owner_profile_db = str(_db_path)
++    if not isinstance(getattr(child, "_continuation_token", None), str) or not child._continuation_token:
++        register_child_continuation(child, parent_agent, _subagent_id)
+     _register_subagent({
+         "subagent_id": _subagent_id,
++        "owner_profile_db": _owner_profile_db,
+         "parent_id": _str_or_none(getattr(child, "_parent_subagent_id", None)),
+         "depth": max(0, _raw_depth - 1) if isinstance(_raw_depth, int) else 0,
+         "goal": goal,
+@@ -775,6 +784,10 @@ class _ChildRun:
+     ) -> Dict[str, Any]:
+         """Shared tail of every failure path: emit ``subagent.complete`` (``status`` defaults to the entry's), note
+         the steer text that won the race with the failure, report the worktree."""
++        private_complete = getattr(self.child_progress_cb, "private_complete", None)
++        if callable(private_complete):
++            with _quiet("Private child completion failed: %s"):
++                private_complete(summary or entry.get("error", "") or preview)
+         _safe_progress(
+             self.child_progress_cb, "subagent.complete", preview=preview, status=status or entry["status"],
+             duration_seconds=entry["duration_seconds"], summary=summary,
+@@ -853,9 +866,12 @@ class _ChildRun:
+         def _run_with_thread_capture():
+             worker_thread_holder["t"] = threading.current_thread()
+             from agent.delegation_context import delegated_child_context
++            _history = getattr(child, "_continuation_history", None)
++            _conv_kw = {"conversation_history": _history} if isinstance(_history, list) else {}
+             with delegated_child_context(str(getattr(child, "session_id", "") or "")):
+                 return child.run_conversation(
+                     user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text,
++                    **_conv_kw,
+                 )
+ 
+         future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)
+@@ -988,6 +1004,10 @@ class _ChildRun:
+             return
+         child = self.child
+         summary = entry["summary"]
++        private_complete = getattr(self.child_progress_cb, "private_complete", None)
++        if callable(private_complete):
++            with _quiet("Private child completion failed: %s"):
++                private_complete(summary or entry.get("error", ""))
+         _files_read: list = []
+         with _quiet(None):
+             _files_read = list(file_state.known_reads(self.child_task_id))[:40]
+@@ -1045,6 +1065,9 @@ class _ChildRun:
+         # processes, httpx clients) so subagent subprocesses don't outlive the delegation.
+         if not close_deferred:
+             _close_child(child, "Failed to close child agent after delegation")
++            with _quiet("Failed to finish child continuation state: %s"):
++                from tools.delegate_continuation_store import finish_child_continuation
++                finish_child_continuation(child, close_deferred=close_deferred)
+         # The child's execute_code kernels live exactly as long as the child (pinned against the LRU
+         # cap while it runs); dispose them here so they never squat the cap after the child is gone.
+         with _quiet("Failed to dispose child execute_code kernels: %s"):
+diff --git a/tools/delegate_tool_progress.py b/tools/delegate_tool_progress.py
+index f5903a1ed9..f67c3761dd 100644
+--- a/tools/delegate_tool_progress.py
++++ b/tools/delegate_tool_progress.py
+@@ -332,6 +332,14 @@ class _ChildProgressRelay:
+             with _quiet("Parent callback failed: %s"):
+                 self.parent_cb(event_type, tool_name, preview, args, **{**self._identity_kwargs(), **kwargs})
+ 
++    def private_complete(self, text: str) -> None:
++        """Deliver the full result only to a consumer explicitly supporting it."""
++        receiver = getattr(self.parent_cb, "__self__", None)
++        callback = getattr(receiver, "private_child_result", None)
++        if callable(callback):
++            with _quiet("Private child result callback failed: %s"):
++                callback(self._identity_kwargs(), text)
++
+     def _tree_line(self, text: str) -> None:
+         """Print one tree-view line above the CLI spinner (no-op without a spinner)."""
+         if self.spinner:
+diff --git a/tools/delegate_tool_registry.py b/tools/delegate_tool_registry.py
+index d4aed02363..4fd4f2a891 100644
+--- a/tools/delegate_tool_registry.py
++++ b/tools/delegate_tool_registry.py
+@@ -156,6 +156,34 @@ def steer_subagent(
+             logger.debug("steer_subagent(%s) failed: %s", subagent_id, exc)
+             return False
+ 
++def steer_discord_child(
++    subagent_id: str, child_session_id: str, parent_session_id: str, parent_agent: Any, text: str,
++    *, profile_db: Optional[str] = None,
++) -> str:
++    """Steer only the exact live child owned by the originating parent."""
++    if not all((subagent_id, child_session_id, parent_session_id, text.strip())):
++        return "refused"
++    with _active_subagents_lock:
++        record = _active_subagents.get(subagent_id)
++        if record is None:
++            return "absent"
++        agent = record.get("agent")
++        if record.get("owner_agent_session_id") != parent_session_id or getattr(agent, "session_id", None) != child_session_id:
++            return "refused"
++        if profile_db is not None and record.get("owner_profile_db") is not None:
++            if record.get("owner_profile_db") != profile_db:
++                return "refused"
++        elif parent_agent is None or getattr(parent_agent, "session_id", None) != parent_session_id or not _owns_subagent_record(record, parent_agent):
++            return "refused"
++        if not record.get("accepting_steer"):
++            return "absent"
++        try:
++            return "queued" if agent.steer(text) else "refused"
++        except Exception:
++            logger.debug("Discord child steering failed", exc_info=True)
++            return "refused"
++
++
+ def _capture_gateway_steer_authority(owner_session_id: Optional[str]) -> tuple[Any, Any]:
+     """Exact request transport + live session generation, if any — an in-process
+     bridge, not a serializable capability. Non-gateway hosts get ``(None, None)``."""

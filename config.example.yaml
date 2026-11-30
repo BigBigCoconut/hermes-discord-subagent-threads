@@ -1,0 +1,9 @@
+# 将以下配置合并到你的 Hermes 配置文件（通常是 ~/.hermes/config.yaml）中
+
+discord:
+  # 开启子代理自动创建私有子区（默认建议先关闭，代码测试通过后再开启）
+  subagent_threads: true
+
+  # 子区闲置多久后自动存档并删除 Discord 临时子区（单位：秒，默认 1800 = 30 分钟）
+  # 设为 0 或负数可关闭自动删除，仅保留功能
+  subagent_thread_idle_seconds: 1800
