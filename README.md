@@ -1,6 +1,6 @@
 # hermes-discord-subagent-threads · Discord 子任务私有子区改造思路
 
-让 Hermes Agent 在 Discord 派发子代理（subagent）时，自动在当前频道下创建**专属私有子区（Private Thread）**，把桌面端才能看到的「实时进度」和「随时插话纠偏」带进手机端 Discord，并支持**任务结束后续聊**与**闲置自动存档清场**。
+让 Hermes Agent 在 Discord 派发子代理（subagent）时，自动在当前频道下创建**专属私有子区（Private Thread）**，把桌面端才能看到的「实时进度」和「随时插话纠偏」带进手机端 Discord，并支持**跨模型/独立思考档位派发**、**任务结束后续聊**与**闲置自动存档清场**。
 
 ## 解决了什么痛点？
 
